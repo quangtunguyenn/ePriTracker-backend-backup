@@ -1,0 +1,284 @@
+﻿using ePriTrackerBackend.Models.DTOs;
+using ePriTrackerBackend.Models.Entities;
+using ePriTrackerBackend.Services.Events;
+using ePriTrackerBackend.Services.Products;
+using ePriTrackerBackend.Services.Suggestions;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using System.Security.Claims;
+
+namespace ePriTrackerBackend.Controllers
+{
+    [Route("api/[controller]")]
+    [ApiController]
+    public class EventController : ControllerBase
+    {
+        private readonly IEventService _eventService;
+        private readonly IProductTrackingService _tracking;
+
+        public EventController(IEventService eventService, IProductTrackingService tracking)
+        {
+            _eventService = eventService;
+            _tracking = tracking;
+        }
+
+        // =======================================================
+        // PHẦN 1: API DÀNH CHO ADMIN QUẢN LÝ SỰ KIỆN
+        // =======================================================
+
+        [HttpGet("crawlPreview")]
+        [Authorize(Roles = "Admin")]
+        public async Task<IActionResult> CrawlPreviewEvents()
+        {
+            try
+            {
+                return Ok(await _eventService.GetPreviewAsync());
+            }
+            catch (Exception ex)
+            {
+                return BadRequest(new { message = ex.Message });
+            }
+        }
+
+        [HttpPost("postEvent")]
+        [Authorize(Roles = "Admin")]
+        public async Task<IActionResult> PostEvent([FromBody] Event tikiEvent)
+        {
+            try
+            {
+                var result = await _eventService.PublishAsync(tikiEvent);
+                string message = result == PublishEventResult.Created
+                    ? "Event published successfully!"
+                    : "This event already exists; its visibility has been updated!";
+
+                // Cào ngay để Admin biết sự kiện có sản phẩm không (trang coupon / chưa mở bán thì người dùng mở ra sẽ trống)
+                int? productCount = await _eventService.CheckLiveProductCountAsync(tikiEvent.EventId);
+                string note = productCount switch
+                {
+                    null => " Loading products from Tiki, check the product count again in a few minutes.",
+                    0 => " Note: no products could be read from this page yet (it may be a coupon page or the sale has not started).",
+                    _ => $" ({productCount} products)"
+                };
+
+                return Ok(new { message = message + note, productCount });
+            }
+            catch (Exception ex)
+            {
+                return BadRequest(new { message = ex.Message });
+            }
+        }
+
+        // Admin lấy TẤT CẢ sự kiện (cả ẩn và hiện) để quản lý
+        [HttpGet("getAllEventsAdmin")]
+        [Authorize(Roles = "Admin")]
+        public async Task<IActionResult> GetAllEventsAdmin()
+        {
+            return Ok(await _eventService.GetAllForAdminAsync());
+        }
+
+        // Bật/Tắt trạng thái IsPublished (Soft Delete / Gỡ bài / Đăng lại)
+        [HttpPut("togglePublish/{eventId}")]
+        [Authorize(Roles = "Admin")]
+        public async Task<IActionResult> TogglePublish(Guid eventId)
+        {
+            var isPublished = await _eventService.TogglePublishAsync(eventId);
+            if (isPublished == null) return NotFound(new { message = "Event not found." });
+
+            return Ok(new { message = isPublished.Value ? "Event republished!" : "Event unpublished successfully!" });
+        }
+
+        // =======================================================
+        // PHẦN 2: API DÀNH CHO USER VÀ ADMIN ĐỂ HIỂN THỊ
+        // =======================================================
+
+        [HttpGet("getPublishedEvents")]
+        [AllowAnonymous] // Khách xem được sự kiện; theo dõi (trackDeal) mới cần đăng nhập
+        public async Task<IActionResult> GetPublishedEvents()
+        {
+            return Ok(await _eventService.GetPublishedAsync());
+        }
+
+        [HttpGet("getPublishedEvents/paged")]
+        [AllowAnonymous]
+        [ProducesResponseType(typeof(PagedResponse<PublishedEventResponse>), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(object), StatusCodes.Status400BadRequest)]
+        public async Task<IActionResult> GetPublishedEventsPaged(
+            [FromQuery] string search = null,
+            [FromQuery] string page = "1",
+            [FromQuery] string pageSize = "20")
+        {
+            if (!PaginationQuery.TryParse(page, pageSize, out var pageNumber, out var size, out var message))
+                return BadRequest(new { message });
+
+            IEnumerable<Event> events = await _eventService.GetPublishedAsync();
+            if (!string.IsNullOrWhiteSpace(search))
+            {
+                var normalizedSearch = VietnameseText.RemoveDiacritics(search.Trim());
+                events = events.Where(evt => normalizedSearch.Length > 0
+                    && evt.Title != null
+                    && VietnameseText.RemoveDiacritics(evt.Title)
+                        .Contains(normalizedSearch, StringComparison.OrdinalIgnoreCase));
+            }
+
+            var ordered = events
+                .OrderByDescending(evt => evt.CreatedAt)
+                .ThenBy(evt => evt.EventId)
+                .ToList();
+            var total = ordered.Count;
+            var offset = (long)(pageNumber - 1) * size;
+            var items = offset > int.MaxValue
+                ? new List<PublishedEventResponse>()
+                : ordered.Skip((int)offset).Take(size).Select(ToPublishedEventResponse).ToList();
+
+            return Ok(new PagedResponse<PublishedEventResponse>(items, pageNumber, size, total));
+        }
+
+        [HttpGet("{eventId:guid}")]
+        [AllowAnonymous]
+        [ProducesResponseType(typeof(PublishedEventResponse), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(object), StatusCodes.Status404NotFound)]
+        public async Task<IActionResult> GetPublishedEvent(Guid eventId)
+        {
+            var evt = await _eventService.GetPublishedByIdAsync(eventId);
+            return evt == null ? NotFound(new { message = "Event not found." }) : Ok(ToPublishedEventResponse(evt));
+        }
+
+        [HttpGet("getLiveEventProducts/{eventId}")]
+        [AllowAnonymous]
+        public async Task<IActionResult> GetLiveEventProducts(Guid eventId)
+        {
+            try
+            {
+                // Khách chỉ đọc cache (không kích hoạt cào sàn); người đã đăng nhập giữ hành vi cũ
+                bool isSignedIn = User.Identity?.IsAuthenticated == true;
+                var result = await _eventService.GetLiveProductsAsync(eventId, allowScrape: isSignedIn);
+
+                return result.Status switch
+                {
+                    LiveProductsStatus.EventNotFound => NotFound(new { message = "Event not found." }),
+                    LiveProductsStatus.NoProducts => BadRequest(new { message = "This event has ended on the platform or has no products." }),
+                    LiveProductsStatus.StillLoading => StatusCode(StatusCodes.Status503ServiceUnavailable,
+                        new { message = "This event's products are still loading from the platform. Please try again in a few minutes." }),
+                    _ => Ok(result.Products)
+                };
+            }
+            catch (Exception ex)
+            {
+                return BadRequest(new { message = ex.Message });
+            }
+        }
+
+        [HttpGet("getLiveEventProducts/{eventId:guid}/paged")]
+        [AllowAnonymous]
+        [ProducesResponseType(typeof(PagedResponse<LiveEventProductDTO>), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(object), StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(typeof(object), StatusCodes.Status404NotFound)]
+        [ProducesResponseType(typeof(object), StatusCodes.Status503ServiceUnavailable)]
+        public async Task<IActionResult> GetLiveEventProductsPaged(
+            Guid eventId,
+            [FromQuery] string search = null,
+            [FromQuery] string page = "1",
+            [FromQuery] string pageSize = "20")
+        {
+            if (!PaginationQuery.TryParse(page, pageSize, out var pageNumber, out var size, out var message))
+                return BadRequest(new { message });
+
+            if (await _eventService.GetPublishedByIdAsync(eventId) == null)
+                return NotFound(new { message = "Event not found." });
+
+            try
+            {
+                bool isSignedIn = User.Identity?.IsAuthenticated == true;
+                var result = await _eventService.GetLiveProductsAsync(eventId, allowScrape: isSignedIn);
+
+                if (result.Status == LiveProductsStatus.StillLoading)
+                {
+                    return StatusCode(StatusCodes.Status503ServiceUnavailable,
+                        new { message = "This event's products are still loading from the platform. Please try again in a few minutes." });
+                }
+
+                if (result.Status == LiveProductsStatus.EventNotFound)
+                    return NotFound(new { message = "Event not found." });
+
+                IEnumerable<LiveEventProductDTO> products = result.Status == LiveProductsStatus.NoProducts
+                    ? Enumerable.Empty<LiveEventProductDTO>()
+                    : result.Products;
+
+                if (!string.IsNullOrWhiteSpace(search))
+                {
+                    var normalizedSearch = VietnameseText.RemoveDiacritics(search.Trim());
+                    products = products.Where(product => normalizedSearch.Length > 0
+                        && product.ProductName != null
+                        && VietnameseText.RemoveDiacritics(product.ProductName)
+                            .Contains(normalizedSearch, StringComparison.OrdinalIgnoreCase));
+                }
+
+                var ordered = products
+                    .OrderBy(product => product.ProductName, StringComparer.OrdinalIgnoreCase)
+                    .ThenBy(product => product.ProductId, StringComparer.Ordinal)
+                    .ToList();
+                var total = ordered.Count;
+                var offset = (long)(pageNumber - 1) * size;
+                var items = offset > int.MaxValue
+                    ? new List<LiveEventProductDTO>()
+                    : ordered.Skip((int)offset).Take(size).ToList();
+
+                return Ok(new PagedResponse<LiveEventProductDTO>(items, pageNumber, size, total));
+            }
+            catch (Exception ex)
+            {
+                return BadRequest(new { message = ex.Message });
+            }
+        }
+
+        [HttpPost("trackDeal")]
+        [Authorize(Roles = "User")]
+        public async Task<IActionResult> TrackDeal([FromBody] TrackDealDto request)
+        {
+            try
+            {
+                // Lấy thông tin User đang đăng nhập từ Token
+                var userId = Guid.Parse(User.FindFirst(ClaimTypes.NameIdentifier)?.Value);
+
+                var result = await _tracking.TrackDealAsync(userId, request);
+
+                if (result == TrackDealResult.AlreadyTracking)
+                    return BadRequest(new { message = "You are already tracking this product!" });
+
+                return Ok(new { message = "Added to your tracking list!" });
+            }
+            catch (Exception ex)
+            {
+                return BadRequest(new { message = ex.Message });
+            }
+        }
+
+        [HttpDelete("deleteEvent/{eventId}")]
+        [Authorize(Roles = "Admin")]
+        public async Task<IActionResult> DeleteEvent(Guid eventId)
+        {
+            try
+            {
+                if (!await _eventService.DeleteAsync(eventId))
+                    return NotFound(new { message = "Event not found." });
+
+                return Ok(new { message = "Event deleted successfully." });
+            }
+            catch (Exception ex)
+            {
+                return BadRequest(new { message = ex.Message });
+            }
+        }
+
+        private static PublishedEventResponse ToPublishedEventResponse(Event evt)
+            => new PublishedEventResponse(
+                evt.EventId,
+                evt.Title,
+                evt.Platform,
+                evt.ImageUrl,
+                evt.EventLink,
+                evt.PreviewImageUrls == null ? Array.Empty<string>() : evt.PreviewImageUrls,
+                evt.EndsAt,
+                evt.EndsAtIsExact);
+    }
+}
